@@ -1,0 +1,1354 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Wireframe Pseudo-3D Road Sandbox (v36 - Radio HUD)</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #3bf;
+      font: 13px/1.4 monospace;
+      overflow: hidden;
+      display: grid;
+      place-items: center;
+    }
+    canvas#c {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 1.6);
+      max-height: calc(100vw / 1.6);
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+    #scanlines {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0px,
+        rgba(0, 0, 0, 0) 2px,
+        rgba(0, 8, 18, 0.28) 2px,
+        rgba(0, 8, 18, 0.28) 4px
+      );
+      z-index: 1;
+    }
+    #hud {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 9px;
+      background: rgba(0, 12, 24, 0.82);
+      border: 1px solid #08d;
+      color: #3bf;
+      padding: 6px 10px;
+      user-select: none;
+      z-index: 2;
+    }
+    input[type="range"] {
+      width: 96px;
+      accent-color: #3bf;
+    }
+    button.hudBtn {
+      background: rgba(0, 22, 40, 0.9);
+      color: inherit;
+      border: 1px solid currentColor;
+      font: inherit;
+      padding: 2px 7px;
+      cursor: pointer;
+    }
+    /* Full-resolution cassette transport: outside the low-res canvas. */
+    #hud { max-width: calc(100vw - 40px); }
+    .radio { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .radioScreen { width: 160px; max-width: 28vw; overflow: hidden; white-space: nowrap;
+      padding: 4px 7px; border: 1px solid #225366; background: #010b13; color: #66dced;
+      box-shadow: inset 0 0 8px #001f2c; font: 12px/1.2 monospace; }
+    #radioTitle { display: inline-block; min-width: 100%; }
+    #radioTitle.scroll { animation: radioScroll 13s linear infinite alternate; }
+    @keyframes radioScroll { 0%,15% {transform:translateX(0)} 85%,100% {transform:translateX(var(--scroll-distance,0px))} }
+    #musicBtn.radioPlay { color: #9ce5a1; border-color: #4a916d; min-width: 30px; }
+    #nextBtn.radioNext { color: #80bbd4; border-color: #34617b; }
+    .reels { display: flex; gap: 4px; }
+    .reels i { display:block; width:3px; height:3px; background:#5b2e16; }
+    .radio.playing .reels i:first-child { animation: reelBlink 1.2s steps(1) infinite; }
+    .radio.playing .reels i:last-child { animation: reelBlink 1.2s steps(1) .6s infinite; }
+    @keyframes reelBlink { 50% {background:#f99a4b; box-shadow:0 0 4px #e75e24} }
+    @media(max-width:600px){#hud{gap:6px;padding:5px 7px}.radioScreen{width:110px;max-width:30vw}}
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <span>NEW MOON CITY</span>
+    <button id="audBtn" class="hudBtn" type="button">Audio: Off</button>
+    <div class="radio" aria-label="Cassette player">
+      <button id="musicBtn" class="hudBtn radioPlay" type="button" aria-label="Play music" aria-pressed="false">&#9654;</button>
+      <div class="radioScreen" aria-label="Now playing"><span id="radioTitle">NEW MOON ECHOES</span></div>
+      <button id="nextBtn" class="hudBtn radioNext" type="button" aria-label="Next track" title="Next track">&#9654;&#9654;</button>
+      <span class="reels" aria-hidden="true"><i></i><i></i></span>
+    </div>
+    <span id="speedVal">0 km/h</span>
+  </div>
+  <canvas id="c" width="640" height="400"></canvas>
+  <div id="scanlines"></div>
+
+  <script>
+    // Display canvas at 640x400 (Atari ST hi-res) for crisp cockpit detail
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    const W = 640;
+    const H = 400;
+    ctx.imageSmoothingEnabled = false;
+
+    // Offscreen world canvas at 320x200 (Atari ST low-res) scaled 2x onto display
+    const WORLD_W = 320;
+    const WORLD_H = 200;
+    const worldCanvas = document.createElement('canvas');
+    worldCanvas.width = WORLD_W;
+    worldCanvas.height = WORLD_H;
+    const wctx = worldCanvas.getContext('2d');
+    wctx.imageSmoothingEnabled = false;
+
+    // Half-res (160x100) additive bloom buffer for authentic CRT phosphor halation
+    const bloomCanvas = document.createElement('canvas');
+    bloomCanvas.width = WORLD_W / 2;
+    bloomCanvas.height = WORLD_H / 2;
+    const bctx = bloomCanvas.getContext('2d');
+    bctx.imageSmoothingEnabled = true;
+
+    const audBtn = document.getElementById('audBtn');
+    const speedVal = document.getElementById('speedVal');
+
+    // Classic blue wireframe palette for the outside world
+    const worldPal = {
+      wire: [24, 184, 255],
+      hi: [185, 242, 255],
+      glow: '#0088ff',
+      accent: [255, 48, 76],
+      accentGlow: '#ff2040',
+      tint: 'rgba(0, 120, 210, 0.08)'
+    };
+
+    // Dark stealth cabin palette: smoked charcoal structure + glowing neon-orange digital speedo
+    const cabinPal = {
+      edge: [46, 52, 62],
+      edgeHi: [74, 82, 96],
+      surface: '#050608',
+      surfaceAlt: '#090b0f',
+      neon: [255, 92, 24],
+      neonHot: [255, 198, 132],
+      neonGlow: '#ff4800'
+    };
+
+    function rgba(rgb, a) {
+      return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${a.toFixed(3)})`;
+    }
+
+    // --- Web Audio SFX: V12 engine hum + passing whoosh ---
+    let audioCtx = null;
+    let audioOn = false;
+    let masterGain = null;
+    let engineOsc = null;
+    let engineSub = null;
+    let engineGain = null;
+    let noiseBuffer = null;
+
+    function buildNoiseBuffer(ac) {
+      const len = ac.sampleRate * 0.6;
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      return buf;
+    }
+
+    function triggerWhoosh(intensity = 0.5) {
+      if (!audioOn || !audioCtx || !noiseBuffer) return;
+      const now = audioCtx.currentTime;
+      const src = audioCtx.createBufferSource();
+      src.buffer = noiseBuffer;
+
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(920, now);
+      filter.frequency.exponentialRampToValueAtTime(210, now + 0.24);
+      filter.Q.setValueAtTime(2.6, now);
+
+      const env = audioCtx.createGain();
+      env.gain.setValueAtTime(0.0001, now);
+      env.gain.linearRampToValueAtTime(0.09 * intensity, now + 0.03);
+      env.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+
+      src.connect(filter);
+      filter.connect(env);
+      env.connect(masterGain);
+
+      src.start(now);
+      src.stop(now + 0.28);
+    }
+
+    function toggleAudio() {
+      if (!audioOn) {
+        if (!audioCtx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new AC();
+          masterGain = audioCtx.createGain();
+          masterGain.gain.value = 0.55;
+          masterGain.connect(audioCtx.destination);
+          noiseBuffer = buildNoiseBuffer(audioCtx);
+
+          const engFilter = audioCtx.createBiquadFilter();
+          engFilter.type = 'lowpass';
+          engFilter.frequency.value = 240;
+
+          engineGain = audioCtx.createGain();
+          engineGain.gain.value = 0.025;
+
+          engineOsc = audioCtx.createOscillator();
+          engineOsc.type = 'sawtooth';
+          engineOsc.frequency.value = 58;
+
+          engineSub = audioCtx.createOscillator();
+          engineSub.type = 'triangle';
+          engineSub.frequency.value = 29;
+
+          engineOsc.connect(engFilter);
+          engineSub.connect(engFilter);
+          engFilter.connect(engineGain);
+          engineGain.connect(masterGain);
+
+          engineOsc.start();
+          engineSub.start();
+        }
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        audioOn = true;
+        audBtn.textContent = 'Audio: On';
+      } else {
+        audioOn = false;
+        audBtn.textContent = 'Audio: Off';
+        if (engineGain && audioCtx) {
+          engineGain.gain.setTargetAtTime(0.0001, audioCtx.currentTime, 0.05);
+        }
+      }
+    }
+    audBtn.addEventListener('click', toggleAudio);
+
+    const keys = new Set();
+    window.addEventListener('keydown', (e) => {
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        e.preventDefault();
+      }
+      keys.add(e.key.toLowerCase());
+    });
+    window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+    const fov = 120;
+
+    // Longer segments (SPAN = 55, 20 segments = 1100 track units) so road transitions breathe
+    const SPAN = 55;
+    const segCurves = [
+      0, 0, 0,
+      0.055, 0.055, 0,     // long flat right sweep
+      -0.062, -0.062, 0,   // long flat left sweep
+      0.048, -0.048, 0,    // long chicane (tunnel sits in segments 9..10)
+      0.064, 0, -0.056,    // long sweeping bends
+      -0.044, 0.050, 0,    // gentle hill + S-bend
+      -0.050, 0            // long exit curve back to loop
+    ];
+    const segHeights = [
+      0, 0, 0,
+      0, 0, 0,             // flat
+      0, 0, 14,            // single crest before chicane
+      0, 0, 0,             // flat through tunnel & exit
+      0, -10, 0,           // mild dip on straight
+      12, 0, 0,            // one hill segment, then flat
+      0, 0                 // flat back to start
+    ];
+    const TRACK_LEN = segCurves.length * SPAN;
+    const trackCurve = new Float32Array(TRACK_LEN);
+    const trackY = new Float32Array(TRACK_LEN);
+
+    let prevC = 0;
+    let nextC = 0;
+    let prevY = 0;
+    let nextY = 0;
+    for (let i = 0; i < TRACK_LEN; i++) {
+      if (i % SPAN === 0) {
+        const seg = (i / SPAN) | 0;
+        prevC = nextC;
+        nextC = segCurves[seg] || 0;
+        prevY = nextY;
+        nextY = segHeights[seg] || 0;
+      }
+      const ease = 0.5 - Math.cos(((i % SPAN) / SPAN) * Math.PI) * 0.5;
+      trackCurve[i] = prevC + (nextC - prevC) * ease;
+      trackY[i] = prevY + (nextY - prevY) * ease;
+    }
+
+    function sample(arr, s) {
+      const wrapped = ((s % TRACK_LEN) + TRACK_LEN) % TRACK_LEN;
+      const idx = wrapped | 0;
+      const next = (idx + 1) % TRACK_LEN;
+      const frac = wrapped - idx;
+      return arr[idx] + (arr[next] - arr[idx]) * frac;
+    }
+
+    const TUNNEL_START = 9 * SPAN;
+    const TUNNEL_END = 11 * SPAN;
+    function isTunnelSlice(idx) {
+      return idx >= TUNNEL_START && idx < TUNNEL_END;
+    }
+
+    // Never show streetlights on any segment that displays curve chevrons, or in dark stretches / tunnel
+    function isChevronSegment(seg) {
+      return Math.abs(segCurves[seg] || 0) > 0.042;
+    }
+
+    function showChevronAt(idx) {
+      if (isTunnelSlice(idx)) return false;
+      const seg = Math.floor(idx / SPAN) % segCurves.length;
+      return isChevronSegment(seg) && Math.abs(trackCurve[idx]) > 0.036;
+    }
+
+    function hasStreetlights(idx) {
+      if (isTunnelSlice(idx)) return false;
+      const seg = Math.floor(idx / SPAN) % segCurves.length;
+      if (isChevronSegment(seg)) return false;
+      if (seg === 5 || seg === 13 || seg === 17) return false; // unlit night straights
+      return true;
+    }
+
+    const DRAW_SLICES = 92;
+    const FOG_START = 28;
+    const FOG_END = DRAW_SLICES;
+    const ROAD_HALF = 11.5;
+    const CAMERA_HEIGHT = 4.4;
+    const MAX_SPEED = 21;
+
+    function effectiveDepth(rawDepth) {
+      return Math.pow(rawDepth, 1.32) * 0.62;
+    }
+
+    let trackPos = 0;
+    let speed = 7;
+    let roadShift = 0;
+    let steerAngle = 0;
+    let carHeading = 0;
+    let skyHeading = 0;
+    let roll = 0;
+    let smoothSlope = 0;
+    let lastWhooshAt = 0;
+    let displaySpeed = 7 / MAX_SPEED;
+    let prevGear = 2;
+    let shiftDipTimer = 0;
+    let mirrorEnvLight = 0.55;
+    let passFlash = 0;
+
+    function strokeWith(target, rgb, fog, drawFn, width = 1, blurScale = 2.6) {
+      target.beginPath();
+      drawFn();
+      target.lineWidth = width;
+      target.strokeStyle = rgba(rgb, fog);
+      target.shadowBlur = blurScale * fog;
+      target.stroke();
+    }
+
+    function drawLine(target, x1, y1, x2, y2) {
+      target.moveTo(x1, y1);
+      target.lineTo(x2, y2);
+    }
+
+    function drawRectOutline(target, x, y, rw, rh) {
+      target.rect(x, y, rw, rh);
+    }
+
+    function drawGlowLamp(target, x, y, rw, rh, rgb, glowColor, fog, boost) {
+      target.save();
+      target.fillStyle = rgba(rgb, Math.min(1, 0.96 * fog));
+      target.shadowColor = glowColor;
+      target.shadowBlur = 7 + 16 * boost;
+      target.fillRect(x, y, rw, rh);
+      target.shadowBlur = 14 + 24 * boost;
+      target.fillStyle = rgba(rgb, Math.min(0.65, 0.55 * fog * (0.4 + boost)));
+      target.fillRect(x - rw * 0.35, y - rh * 0.4, rw * 1.7, rh * 1.8);
+      target.restore();
+    }
+
+    // Star-only parallax layer in the 320x200 world buffer (hidden while inside tunnel)
+    function drawSky(timeSec) {
+      const skyBottom = WORLD_H * 0.52;
+      wctx.save();
+      wctx.shadowColor = worldPal.glow;
+
+      for (let i = 1; i <= 75; i++) {
+        const baseX = (((i * i * 37 + i * 173) % 1000) / 1000) * WORLD_W;
+        const depthLayer = 0.55 + (i % 5) * 0.16;
+        const sx = ((baseX - skyHeading * depthLayer) % WORLD_W + WORLD_W) % WORLD_W;
+        const sy = (((i * 251 + i * i * 13) % 1000) / 1000) * (skyBottom * 0.88);
+        const twinkle = 0.25 + 0.65 * Math.abs(Math.sin(timeSec * (1.2 + (i % 7) * 0.45) + i * 2.1));
+        const horizonFade = Math.max(0, 1 - sy / skyBottom);
+        const alpha = twinkle * horizonFade * 0.88;
+        if (alpha <= 0.08) continue;
+        wctx.fillStyle = rgba(worldPal.hi, alpha);
+        wctx.shadowBlur = i % 9 === 0 ? 3 : 0;
+        wctx.fillRect(Math.floor(sx), Math.floor(sy), 1, 1);
+      }
+
+      const cityPresence=Math.pow(Math.max(0,Math.sin(trackPos/115+.7)),4)*.42;
+      if(cityPresence>.03){
+        for(let i=0;i<17;i++){
+          const x=((238+i*3.4-skyHeading*.28)%WORLD_W+WORLD_W)%WORLD_W;
+          const h=2+((i*13+i*i*3)%8);
+          wctx.shadowBlur=0;wctx.fillStyle=`rgba(6,38,67,${(cityPresence*.5).toFixed(3)})`;
+          wctx.fillRect(Math.round(x),Math.round(skyBottom-3-h),3,h+2);
+          if(i%3){wctx.fillStyle=rgba(worldPal.hi,cityPresence*.4);
+            wctx.fillRect(Math.round(x+1),Math.round(skyBottom-h-1),1,1);}
+        }
+      }
+      wctx.restore();
+    }
+
+    function drawOncomingCar(s, laneOffset, clipY, fog) {
+      const yBase = s.screenY(0);
+      const yRoof = s.screenY(2.55);
+      if (yBase >= clipY || yRoof >= clipY) return;
+
+      const bodyL = s.screenX(laneOffset - 1.9);
+      const bodyR = s.screenX(laneOffset + 1.9);
+      const roofL = s.screenX(laneOffset - 1.25);
+      const roofR = s.screenX(laneOffset + 1.25);
+      const yBelt = s.screenY(1.25);
+      const yWheel = s.screenY(0.15);
+
+      wctx.shadowBlur = 0;
+      wctx.fillStyle = '#000';
+      wctx.beginPath();
+      wctx.moveTo(bodyL, yWheel);
+      wctx.lineTo(bodyL, yBelt);
+      wctx.lineTo(roofL, yRoof);
+      wctx.lineTo(roofR, yRoof);
+      wctx.lineTo(bodyR, yBelt);
+      wctx.lineTo(bodyR, yWheel);
+      wctx.closePath();
+      wctx.fill();
+
+      strokeWith(wctx, worldPal.wire, fog, () => {
+        drawLine(wctx, bodyL, yWheel, bodyL, yBelt);
+        drawLine(wctx, bodyL, yBelt, bodyR, yBelt);
+        drawLine(wctx, bodyR, yBelt, bodyR, yWheel);
+        drawLine(wctx, bodyR, yWheel, bodyL, yWheel);
+        drawLine(wctx, bodyL, yBelt, roofL, yRoof);
+        drawLine(wctx, roofL, yRoof, roofR, yRoof);
+        drawLine(wctx, roofR, yRoof, bodyR, yBelt);
+        const hw = Math.max(1, 0.52 * s.scale);
+        const hh = Math.max(1, 0.34 * s.scale);
+        drawRectOutline(wctx, bodyL + 0.28 * s.scale, yBelt + 0.2 * s.scale, hw, hh);
+        drawRectOutline(wctx, bodyR - 0.28 * s.scale - hw, yBelt + 0.2 * s.scale, hw, hh);
+      });
+
+      if (s.rawDepth < 42) {
+        const proximity = Math.pow(1 - s.rawDepth / 42, 1.35);
+        const hw = Math.max(1.2, 0.58 * s.scale);
+        const hh = Math.max(1, 0.38 * s.scale);
+        drawGlowLamp(wctx, bodyL + 0.25 * s.scale, yBelt + 0.18 * s.scale, hw, hh, worldPal.hi, worldPal.glow, fog, proximity);
+        drawGlowLamp(wctx, bodyR - 0.25 * s.scale - hw, yBelt + 0.18 * s.scale, hw, hh, worldPal.hi, worldPal.glow, fog, proximity);
+      }
+    }
+
+    function drawSameLaneCar(s, laneOffset, clipY, fog) {
+      const yBase = s.screenY(0);
+      const yRoof = s.screenY(2.45);
+      if (yBase >= clipY || yRoof >= clipY) return;
+
+      const bodyL = s.screenX(laneOffset - 1.95);
+      const bodyR = s.screenX(laneOffset + 1.95);
+      const roofL = s.screenX(laneOffset - 1.32);
+      const roofR = s.screenX(laneOffset + 1.32);
+      const yDeck = s.screenY(1.28);
+      const yWheel = s.screenY(0.15);
+
+      wctx.shadowBlur = 0;
+      wctx.fillStyle = '#000';
+      wctx.beginPath();
+      wctx.moveTo(bodyL, yWheel);
+      wctx.lineTo(bodyL, yDeck);
+      wctx.lineTo(roofL, yRoof);
+      wctx.lineTo(roofR, yRoof);
+      wctx.lineTo(bodyR, yDeck);
+      wctx.lineTo(bodyR, yWheel);
+      wctx.closePath();
+      wctx.fill();
+
+      strokeWith(wctx, worldPal.wire, fog, () => {
+        drawLine(wctx, bodyL, yWheel, bodyL, yDeck);
+        drawLine(wctx, bodyL, yDeck, bodyR, yDeck);
+        drawLine(wctx, bodyR, yDeck, bodyR, yWheel);
+        drawLine(wctx, bodyR, yWheel, bodyL, yWheel);
+        drawLine(wctx, bodyL, yDeck, roofL, yRoof);
+        drawLine(wctx, roofL, yRoof, roofR, yRoof);
+        drawLine(wctx, roofR, yRoof, bodyR, yDeck);
+      });
+
+      const tw = Math.max(1.3, 0.72 * s.scale);
+      const th = Math.max(0.9, 0.28 * s.scale);
+      const ty = yDeck + 0.23 * s.scale;
+      for (const tx of [bodyL + 0.2 * s.scale, bodyR - 0.2 * s.scale - tw]) {
+        drawGlowLamp(wctx, tx, ty, tw, th, worldPal.accent, worldPal.accentGlow, fog, 0.7);
+      }
+    }
+
+    // Pre-rendered static masks for the old-school rearview mirror
+    const MIRROR_W = 194;
+    const MIRROR_H = 38;
+    const MIRROR_X = 368; // Positioned right of screen center (W * 0.5 = 320)
+    const MIRROR_Y = 12;
+
+    const mirrorMask = document.createElement('canvas');
+    mirrorMask.width = MIRROR_W;
+    mirrorMask.height = MIRROR_H;
+    (function buildMirrorMask() {
+      const mctx = mirrorMask.getContext('2d');
+      mctx.imageSmoothingEnabled = true;
+
+      // Solid near-black cabin interior surrounding the rear window cutout
+      mctx.fillStyle = '#040508';
+      mctx.fillRect(0, 0, MIRROR_W, MIRROR_H);
+
+      // Punch out the wide trapezoidal rear window opening
+      mctx.globalCompositeOperation = 'destination-out';
+      mctx.beginPath();
+      mctx.moveTo(22, 4);
+      mctx.lineTo(MIRROR_W - 22, 4);
+      mctx.lineTo(MIRROR_W - 9, MIRROR_H - 8);
+      mctx.lineTo(9, MIRROR_H - 8);
+      mctx.closePath();
+      mctx.fill();
+
+      // Paint backseat bench, headrests, and woman silhouette dark so they pop against the lit rear window
+      mctx.globalCompositeOperation = 'source-over';
+      mctx.fillStyle = '#05070b';
+
+      // Rear seat backrest ridge
+      mctx.fillRect(8, MIRROR_H - 11, MIRROR_W - 16, 11);
+
+      // Left & right rear seat headrests
+      mctx.fillRect(36, MIRROR_H - 19, 28, 10);
+      mctx.fillRect(MIRROR_W - 64, MIRROR_H - 19, 28, 10);
+
+      // Woman's dark silhouette seated slightly right of center (80s volume hair + head + shoulders)
+      const px = 122;
+      mctx.beginPath();
+      mctx.moveTo(px - 22, MIRROR_H - 8);
+      mctx.lineTo(px - 15, MIRROR_H - 17);
+      mctx.lineTo(px - 8, MIRROR_H - 19);
+      mctx.lineTo(px + 8, MIRROR_H - 19);
+      mctx.lineTo(px + 15, MIRROR_H - 17);
+      mctx.lineTo(px + 22, MIRROR_H - 8);
+      mctx.closePath();
+      mctx.fill();
+
+      // Wavy shoulder-length hair & head silhouette
+      mctx.beginPath();
+      mctx.ellipse(px, 16, 10.5, 9, 0, 0, Math.PI * 2);
+      mctx.ellipse(px - 6, 21, 5.5, 7, -0.25, 0, Math.PI * 2);
+      mctx.ellipse(px + 6, 21, 5.5, 7, 0.25, 0, Math.PI * 2);
+      mctx.fill();
+    })();
+
+    // Claustrophobic arched tunnel mask stamped behind the cabin silhouette when inside the tunnel
+    const tunnelMirrorMask = document.createElement('canvas');
+    tunnelMirrorMask.width = MIRROR_W;
+    tunnelMirrorMask.height = MIRROR_H;
+    (function buildTunnelMirrorMask() {
+      const tctx = tunnelMirrorMask.getContext('2d');
+      tctx.imageSmoothingEnabled = true;
+
+      // Dark concrete tunnel walls filling the entire mirror (hiding the open sky/horizon)
+      tctx.fillStyle = '#03050a';
+      tctx.fillRect(0, 0, MIRROR_W, MIRROR_H);
+
+      // Cut out a tight arched vault aperture centered behind the car
+      tctx.globalCompositeOperation = 'destination-out';
+      tctx.beginPath();
+      tctx.moveTo(42, MIRROR_H);
+      tctx.lineTo(48, 15);
+      tctx.quadraticCurveTo(MIRROR_W * 0.5, 2, MIRROR_W - 48, 15);
+      tctx.lineTo(MIRROR_W - 42, MIRROR_H);
+      tctx.closePath();
+      tctx.fill();
+
+      // Subtle inner concrete vault rib outline for claustrophobic depth
+      tctx.globalCompositeOperation = 'source-over';
+      tctx.strokeStyle = 'rgba(40, 150, 230, 0.42)';
+      tctx.lineWidth = 1.2;
+      tctx.beginPath();
+      tctx.moveTo(48, 15);
+      tctx.quadraticCurveTo(MIRROR_W * 0.5, 2, MIRROR_W - 48, 15);
+      tctx.stroke();
+    })();
+
+    // Persistent mirror buffer for soft blur + ghosted phosphor trail ("after effect")
+    const mirrorBuf = document.createElement('canvas');
+    mirrorBuf.width = MIRROR_W;
+    mirrorBuf.height = MIRROR_H;
+    const mrctx = mirrorBuf.getContext('2d');
+    mrctx.imageSmoothingEnabled = true;
+
+    const mirrorBlurBuf = document.createElement('canvas');
+    mirrorBlurBuf.width = Math.round(MIRROR_W * 0.5);
+    mirrorBlurBuf.height = Math.round(MIRROR_H * 0.5);
+    const mbctx = mirrorBlurBuf.getContext('2d');
+    mbctx.imageSmoothingEnabled = true;
+
+    // Track-data brightness cue for the rear window:
+    // tunnel stays lit by overhead crown lamps (with tighter vault mask hiding the horizon).
+    function targetMirrorBrightness(sliceIdx) {
+      if (isTunnelSlice(sliceIdx)) {
+        const ribPulse = Math.cos(((sliceIdx % 4) / 4) * Math.PI * 2);
+        return 0.62 + Math.max(0, ribPulse) * 0.34;
+      }
+      if (hasStreetlights(sliceIdx)) {
+        const lampPhase = Math.cos(((sliceIdx % 8) / 8) * Math.PI * 2);
+        return 0.72 + Math.max(0, lampPhase) * 0.28;
+      }
+      return 0.28;
+    }
+
+    // Zero-projection old-school rearview mirror with track-reactive backlight, tunnel vault mask, and speed-scaled shake
+    function drawRearviewMirror(timeSec, speedRatio, dt, sliceIdx) {
+      const mx = MIRROR_X;
+      const my = MIRROR_Y;
+      const mw = MIRROR_W;
+      const mh = MIRROR_H;
+      const midX = mw * 0.5;
+      const horizonY = 14;
+      const botY = mh - 8;
+      const inTunnelNow = isTunnelSlice(sliceIdx);
+
+      const targetLight = targetMirrorBrightness(sliceIdx);
+      mirrorEnvLight += (targetLight - mirrorEnvLight) * (1 - Math.exp(-5.5 * dt));
+
+      // Vibration scales strictly with car speed so the mirror settles completely when nearly stopped
+      const shakeAmp = speedRatio < 0.02 ? 0 : Math.pow(speedRatio, 1.15) * 2.6;
+      const jx = (Math.sin(timeSec * 41.3) + Math.cos(timeSec * 67.1) * 0.6) * shakeAmp;
+      const jy = (Math.cos(timeSec * 53.7) + Math.sin(timeSec * 29.9) * 0.5) * shakeAmp * 0.72;
+
+      // Fade previous frame partially instead of clearing so dashes & edges leave a ghostly trail
+      mrctx.fillStyle = 'rgba(0, 2, 6, 0.34)';
+      mrctx.fillRect(0, 0, mw, mh);
+
+      mrctx.save();
+      mrctx.translate(jx, jy);
+
+      // Backlit outside world behind the dark cabin silhouette
+      const skyR = Math.round(8 + mirrorEnvLight * 46);
+      const skyG = Math.round(14 + mirrorEnvLight * 112);
+      const skyB = Math.round(22 + mirrorEnvLight * 168);
+      mrctx.fillStyle = `rgba(${skyR}, ${skyG}, ${skyB}, 0.86)`;
+      mrctx.fillRect(0, 0, mw, horizonY);
+
+      const gndR = Math.round(4 + mirrorEnvLight * 24);
+      const gndG = Math.round(8 + mirrorEnvLight * 66);
+      const gndB = Math.round(14 + mirrorEnvLight * 110);
+      mrctx.fillStyle = `rgba(${gndR}, ${gndG}, ${gndB}, 0.86)`;
+      mrctx.fillRect(0, horizonY, mw, mh - horizonY);
+
+      // Fixed straight vanishing road edges (skip open horizon line while inside the tunnel)
+      const lineAlpha = 0.14 + mirrorEnvLight * 0.76;
+      mrctx.strokeStyle = rgba(worldPal.hi, lineAlpha);
+      mrctx.lineWidth = 1.4;
+      mrctx.beginPath();
+      if (!inTunnelNow) {
+        drawLine(mrctx, 10, horizonY, mw - 10, horizonY);
+      }
+      drawLine(mrctx, midX - 8, horizonY, midX - 66, botY);
+      drawLine(mrctx, midX + 8, horizonY, midX + 66, botY);
+      mrctx.stroke();
+
+      // Intentionally chunky stepped center-line animation (4 discrete steps driven by trackPos)
+      const stepPhase = Math.floor(trackPos * 0.55) % 4;
+      const bands = 4;
+      mrctx.fillStyle = rgba(worldPal.hi, 0.12 + mirrorEnvLight * 0.84);
+      for (let b = 0; b < bands; b++) {
+        const t0 = (b + stepPhase / 4) / bands;
+        const t1 = Math.min(1, t0 + 0.13);
+        const y0 = Math.round(horizonY + t0 * t0 * (botY - horizonY));
+        const y1 = Math.round(horizonY + t1 * t1 * (botY - horizonY));
+        if (y1 <= y0) continue;
+        const halfW = Math.max(1, Math.round(1 + t0 * 2.5));
+        mrctx.fillRect(Math.round(midX - halfW), y0, halfW * 2, y1 - y0);
+
+        // Stepped overhead ceiling light strips when inside the tunnel
+        if (inTunnelNow) {
+          const cy0 = Math.round(14 - t0 * 9);
+          const cw = Math.max(3, Math.round(5 + t0 * 14));
+          mrctx.fillRect(Math.round(midX - cw), cy0, cw * 2, 2);
+        }
+      }
+
+      // Stamp claustrophobic arched tunnel walls before the cabin silhouette when inside the tunnel
+      if (inTunnelNow) {
+        mrctx.drawImage(tunnelMirrorMask, 0, 0);
+      }
+
+      // Stamp the dark backseat + rear window + passenger silhouette mask over the view
+      mrctx.drawImage(mirrorMask, 0, 0);
+      mrctx.restore();
+
+      // Downsample once to half-res for an authentic cheap demo blur pass
+      mbctx.clearRect(0, 0, mirrorBlurBuf.width, mirrorBlurBuf.height);
+      mbctx.drawImage(mirrorBuf, 0, 0, mirrorBlurBuf.width, mirrorBlurBuf.height);
+
+      ctx.save();
+      // Mounting stalk up to the roof edge
+      ctx.strokeStyle = rgba(cabinPal.edgeHi, 0.75);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(mx + midX - 10, 0);
+      ctx.lineTo(mx + midX - 5, my);
+      ctx.moveTo(mx + midX + 10, 0);
+      ctx.lineTo(mx + midX + 5, my);
+      ctx.stroke();
+
+      // Mirror glass clip
+      ctx.beginPath();
+      ctx.moveTo(mx + 6, my);
+      ctx.lineTo(mx + mw - 6, my);
+      ctx.lineTo(mx + mw, my + mh);
+      ctx.lineTo(mx, my + mh);
+      ctx.closePath();
+      ctx.fillStyle = '#000';
+      ctx.fill();
+      ctx.save();
+      ctx.clip();
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.globalAlpha = 0.42;
+      ctx.drawImage(mirrorBuf, mx, my, mw, mh);
+      ctx.globalAlpha = 0.82;
+      ctx.drawImage(mirrorBlurBuf, mx, my, mw, mh);
+      ctx.globalAlpha = 1;
+      ctx.imageSmoothingEnabled = false;
+      ctx.restore();
+
+      // Silhouette is composited AFTER the blurred reflection, at full opacity.
+      // This guarantees the passenger never disappears when the car stops.
+      ctx.save();ctx.globalAlpha=1;ctx.shadowBlur=0;
+      ctx.drawImage(mirrorMask,mx,my,mw,mh);
+      ctx.restore();
+      // Solid faceted mirror housing and faint glass reflection.
+      ctx.save();ctx.beginPath();ctx.rect(mx+10,my+3,mw-20,mh-9);ctx.clip();
+      ctx.strokeStyle=`rgba(155,212,245,${(0.035+passFlash*.15).toFixed(3)})`;
+      ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(mx+44,my-4);ctx.lineTo(mx+72,my+mh+7);ctx.stroke();ctx.restore();
+      ctx.fillStyle='#0d131b';ctx.beginPath();ctx.moveTo(mx+7,my);ctx.lineTo(mx+mw-7,my);
+      ctx.lineTo(mx+mw-12,my-4);ctx.lineTo(mx+12,my-4);ctx.closePath();ctx.fill();
+      ctx.fillStyle='#020407';ctx.fillRect(mx+5,my+mh,mw-10,4);
+      // Dark outer mirror bezel
+      ctx.beginPath();
+      ctx.moveTo(mx + 6, my);
+      ctx.lineTo(mx + mw - 6, my);
+      ctx.lineTo(mx + mw, my + mh);
+      ctx.lineTo(mx, my + mh);
+      ctx.closePath();
+      ctx.strokeStyle = rgba(cabinPal.edgeHi, 0.85);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Dark stealth futuristic cockpit with a single centerpiece neon-orange digital speedometer
+    // (sweeping twin-wing LED velocity bar + crisp large 3-digit readout) and KITT gullwing yoke.
+
+    const digitBars=[[[ -9,-16],[9,-16],[6,-13],[-6,-13]],[[10,-15],[13,-12],[13,-2],[10,-1]],
+      [[10,1],[13,2],[13,12],[10,15]],[[-6,13],[6,13],[9,16],[-9,16]],
+      [[-13,2],[-10,1],[-10,15],[-13,12]],[[-13,-12],[-10,-15],[-10,-1],[-13,-2]],
+      [[-7,-1],[7,-1],[10,0],[7,1],[-7,1],[-10,0]]];
+    const numeralMap=[[0,1,2,3,4,5],[1,2],[0,1,6,4,3],[0,1,6,2,3],
+      [5,6,1,2],[0,5,6,2,3],[0,5,6,4,2,3],[0,1,2],[0,1,2,3,4,5,6],[0,1,2,3,5,6]];
+    function digitalSpeed(cx,cy,text){
+      ctx.save();ctx.translate(cx,cy);ctx.scale(.85,.85);
+      text.split('').forEach((ch,i)=>digitBars.forEach((pts,j)=>{
+        ctx.beginPath();pts.forEach(([x,y],k)=>k?ctx.lineTo((i-1)*30+x,y):ctx.moveTo((i-1)*30+x,y));ctx.closePath();
+        const lit=numeralMap[Number(ch)].includes(j);
+        ctx.fillStyle=lit?rgba(cabinPal.neon,.98):'rgba(255,74,20,.085)';
+        ctx.shadowColor=lit?cabinPal.neonGlow:'transparent';ctx.shadowBlur=lit?8:0;ctx.fill();
+      }));ctx.restore();
+    }
+    const grille=document.createElement('canvas');grille.width=270;grille.height=78;
+    const gc=grille.getContext('2d');
+    for(let y=1;y<78;y+=3){gc.fillStyle='rgba(0,0,0,.18)';gc.fillRect(0,y,270,1);}
+    let waveEnergy=0,waveBurstEnd=0,waveNextBurst=3.5;
+    const waveCanvas=document.createElement('canvas');waveCanvas.width=94;waveCanvas.height=24;
+    const wc=waveCanvas.getContext('2d');
+    function waveform(cx,cy,t){
+      if(t>waveNextBurst){waveBurstEnd=t+.6+Math.random()*1.15;
+        waveNextBurst=waveBurstEnd+2.8+Math.random()*5.5;}
+      const target=t<waveBurstEnd?.65+.35*Math.sin(t*11)**2:.055;
+      waveEnergy+=(target-waveEnergy)*.055;
+      wc.fillStyle='rgba(0,4,8,.27)';wc.fillRect(0,0,94,24);wc.beginPath();
+      for(let x=1;x<93;x++){
+        const u=x/94,envelope=Math.pow(Math.sin(Math.PI*u),.7);
+        const base=Math.sin(x*.34-t*10)+.42*Math.sin(x*.79+t*17);
+        const sharp=Math.sign(base)*Math.pow(Math.abs(base)/1.42,3);
+        const y=12-(sharp*waveEnergy*12+.14*Math.sin(t*2.2+x*.11))*envelope;
+        if(x===1)wc.moveTo(x,y);else wc.lineTo(x,y);
+      }
+      wc.strokeStyle='rgba(54,220,255,.93)';wc.lineWidth=.75;
+      wc.shadowColor='#00baff';wc.shadowBlur=3;wc.stroke();wc.shadowBlur=0;
+      wc.fillStyle='rgba(0,3,7,.86)';wc.fillRect((t*17)%111-8,0,2.1,24);
+      wc.fillStyle='rgba(0,3,7,.62)';wc.fillRect((t*9+39)%137-16,0,1.1,24);
+      ctx.drawImage(waveCanvas,cx-47,cy-12);
+    }
+    let cabinPitch=0,lastCockpitSpeed=speed;
+    function sculptedYoke(cx,cy,light){
+      ctx.save();ctx.translate(cx,cy);ctx.scale(1.15,1.15);ctx.rotate(steerAngle*.52);
+      function poly(pts,fill,stroke){ctx.beginPath();pts.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));
+        ctx.closePath();ctx.fillStyle=fill;ctx.fill();if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}}
+      const shell=[[-105,-32],[-77,-32],[-57,3],[-23,-8],[23,-8],[57,3],[77,-32],[105,-32],[86,17],[42,25],[-42,25],[-86,17]];
+      poly(shell.map(([x,y])=>[x,y+7]),'#010203','rgba(35,42,52,.85)');
+      poly([[-105,-32],[-77,-32],[-57,3],[-86,17]],'#111720');
+      poly([[105,-32],[77,-32],[57,3],[86,17]],'#10151d');
+      poly([[-77,-32],[-57,3],[-23,-8],[23,-8],[57,3],[77,-32],[86,17],[42,18],[-42,18],[-86,17]],'#080b10','rgba(76,88,102,.78)');
+      poly([[-42,18],[42,18],[34,24],[-34,24]],'#030507','rgba(36,44,54,.7)');
+      poly([[-24,-8],[24,-8],[18,8],[-18,8]],'#121820','rgba(75,87,103,.7)');
+      poly([[-14,-3],[14,-3],[12,7],[-12,7]],'#030506','rgba(33,43,54,.9)');
+      ctx.strokeStyle=`rgba(72,${Math.round(91+light*58)},${Math.round(112+light*70)},${(.3+light*.35).toFixed(3)})`;
+      ctx.beginPath();ctx.moveTo(-102,-29);ctx.lineTo(-79,-29);ctx.lineTo(-60,5);
+      ctx.moveTo(102,-29);ctx.lineTo(79,-29);ctx.lineTo(60,5);ctx.stroke();
+      ctx.fillStyle=rgba(cabinPal.neon,.93);ctx.shadowColor=cabinPal.neonGlow;ctx.shadowBlur=7;
+      ctx.fillRect(-98,-28,15,2);ctx.fillRect(83,-28,15,2);
+      ctx.restore();
+    }
+
+    function drawStealthCockpit(timeSec, speedRatio) {
+      const vibY = Math.sin(timeSec * (15 + speedRatio * 30)) * (0.18 + speedRatio * 0.42);
+      const drvX=W*.5-steerAngle*4.5;
+      const acceleration=(speed-lastCockpitSpeed)*60;lastCockpitSpeed=speed;
+      cabinPitch+=(Math.max(-2,Math.min(2,acceleration*.7))-cabinPitch)*.08;
+      const cowlY = Math.round(H * 0.795 + vibY);
+      const podTopY = Math.round(H * 0.728 + vibY);
+
+      ctx.save();
+      // Deep matte-obsidian cockpit silhouette
+      ctx.fillStyle = cabinPal.surface;
+      ctx.shadowBlur = 0;
+      ctx.beginPath();
+      ctx.moveTo(0, H);
+      ctx.lineTo(0, cowlY + 18);
+      ctx.lineTo(84, cowlY);
+      ctx.lineTo(drvX - 178, cowlY);
+      ctx.lineTo(drvX - 140, podTopY);
+      ctx.lineTo(drvX + 140, podTopY);
+      ctx.lineTo(drvX + 178, cowlY);
+      ctx.lineTo(W - 84, cowlY);
+      ctx.lineTo(W, cowlY + 18);
+      ctx.lineTo(W, H);
+      ctx.closePath();
+      ctx.fill();
+
+      // Subtle dark-slate bevel facets (no bright white outlines)
+      ctx.fillStyle = cabinPal.surfaceAlt;
+      ctx.beginPath();
+      ctx.moveTo(drvX - 166, cowlY + 5);
+      ctx.lineTo(drvX - 134, podTopY + 5);
+      ctx.lineTo(drvX + 134, podTopY + 5);
+      ctx.lineTo(drvX + 166, cowlY + 5);
+      ctx.lineTo(drvX + 182, H);
+      ctx.lineTo(drvX - 182, H);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = rgba(cabinPal.edge, 0.88);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      drawLine(ctx, 0, cowlY + 18, 84, cowlY);
+      drawLine(ctx, 84, cowlY, drvX - 178, cowlY);
+      drawLine(ctx, drvX - 178, cowlY, drvX - 140, podTopY);
+      drawLine(ctx, drvX - 140, podTopY, drvX + 140, podTopY);
+      drawLine(ctx, drvX + 140, podTopY, drvX + 178, cowlY);
+      drawLine(ctx, drvX + 178, cowlY, W - 84, cowlY);
+      drawLine(ctx, W - 84, cowlY, W, cowlY + 18);
+      ctx.stroke();
+
+      const coolLight=Math.min(1,mirrorEnvLight*.68+passFlash*.75);
+      ctx.save();ctx.strokeStyle=`rgba(50,${Math.round(75+coolLight*105)},${Math.round(110+coolLight*130)},${(.12+coolLight*.5).toFixed(3)})`;
+      ctx.shadowColor='#18aaff';ctx.shadowBlur=2+coolLight*6;ctx.lineWidth=1.2;
+      ctx.beginPath();drawLine(ctx,84,cowlY-1,drvX-178,cowlY-1);
+      drawLine(ctx,drvX+178,cowlY-1,W-84,cowlY-1);ctx.stroke();ctx.restore();
+      // Thin neon-orange brow hairline above the speedo display
+      const glowPulse = 0.72 + 0.28 * displaySpeed;
+      ctx.save();
+      ctx.strokeStyle = rgba(cabinPal.neon, 0.42 + 0.35 * displaySpeed);
+      ctx.shadowColor = cabinPal.neonGlow;
+      ctx.shadowBlur = 7 * glowPulse;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      drawLine(ctx, drvX - 118, podTopY + 9, drvX + 118, podTopY + 9);
+      ctx.stroke();
+      ctx.restore();
+
+      // Exciting centerpiece digital speedometer:
+      // 1) Symmetrical outward-sweeping slanted LED velocity wings (12 segments per side)
+      const segs = 12;
+      const litSegs = Math.round(Math.max(0, Math.min(1, displaySpeed)) * segs);
+      const wingBaseY = podTopY + 46;
+
+      for (const side of [-1, 1]) {
+        for (let i = 0; i < segs; i++) {
+          const frac = (i + 1) / segs;
+          const x = drvX + side * (46 + i * 7.6);
+          const h = 9 + frac * 17;
+          const yBot = wingBaseY + 2 - frac * 6;
+          const yTop = yBot - h;
+          const slant = side * 3.2;
+          const active = i < litSegs;
+
+          ctx.beginPath();
+          ctx.moveTo(x, yBot);
+          ctx.lineTo(x + slant, yTop);
+          ctx.lineTo(x + slant + side * 4.6, yTop);
+          ctx.lineTo(x + side * 4.6, yBot);
+          ctx.closePath();
+
+          if (active) {
+            const hot = i >= segs - 3;
+            ctx.save();
+            ctx.fillStyle = hot
+              ? rgba(cabinPal.neonHot, 0.98)
+              : rgba(cabinPal.neon, 0.62 + 0.36 * frac);
+            ctx.shadowColor = cabinPal.neonGlow;
+            ctx.shadowBlur = hot ? 14 : 9;
+            ctx.fill();
+            ctx.restore();
+          } else {
+            ctx.fillStyle = 'rgba(255, 82, 18, 0.11)';
+            ctx.fill();
+          }
+        }
+      }
+
+      const kmh=String(Math.round(speed/MAX_SPEED*187)).padStart(3,'0');
+      ctx.save();ctx.beginPath();ctx.rect(drvX-135,podTopY+13,270,85);ctx.clip();
+      digitalSpeed(drvX,podTopY+32,kmh);
+      waveform(drvX,podTopY+72,timeSec);
+      ctx.drawImage(grille,drvX-135,podTopY+13);
+      ctx.strokeStyle=`rgba(125,199,229,${(.025+passFlash*.18).toFixed(3)})`;
+      ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(drvX-115,podTopY+17);
+      ctx.lineTo(drvX-91,podTopY+78);ctx.stroke();ctx.restore();
+      const wheelY=H-20+cabinPitch;
+      ctx.save();ctx.fillStyle='#030508';ctx.beginPath();ctx.moveTo(drvX-24,H);
+      ctx.lineTo(drvX-15,wheelY-10);ctx.lineTo(drvX+15,wheelY-10);
+      ctx.lineTo(drvX+24,H);ctx.closePath();ctx.fill();ctx.restore();
+      sculptedYoke(drvX+carHeading*2.5,wheelY,coolLight);
+      ctx.restore();
+    }
+
+
+          // New Moon Echoes soundtrack: isolated from the vehicle audio engine.
+      (()=>{
+      const melody=[[0.0,0.5,59],[0.0,0.5,74],[0.5,0.25,78],[0.75,0.25,71],[1.0,0.25,59],[1.25,0.5,78],[1.75,0.25,76],[2.0,0.5,59],[2.5,0.5,74],[3.0,0.5,59],[3.5,0.5,71],[4.0,0.5,79],[4.0,0.5,64],[4.5,0.25,78],[4.75,0.25,76],[5.0,0.25,64],[5.25,0.5,78],[5.75,0.25,74],[6.0,1.0,64],[7.0,1.0,64],[8.0,1.0,62],[9.0,0.5,62],[9.5,0.5,78],[10.0,1.0,79],[10.0,1.0,64],[11.0,1.0,64],[11.0,1.0,78],[12.0,0.25,59],[12.0,0.25,76],[12.25,0.75,74],[13.0,0.5,59],[13.5,0.25,76],[13.75,0.25,74],[14.0,0.25,59],[14.0,0.25,76],[14.25,0.75,74],[15.0,0.5,59],[15.5,0.5,74],[16.0,0.5,59],[16.0,0.5,74],[16.5,0.25,78],[16.75,0.25,71],[17.0,0.25,59],[17.25,0.5,78],[17.75,0.25,76],[18.0,0.5,59],[18.5,0.5,74],[19.0,0.5,59],[19.5,0.5,71],[20.0,0.5,79],[20.0,0.5,64],[20.5,0.25,78],[20.75,0.25,76],[21.0,0.25,64],[21.25,0.5,78],[21.75,0.25,74],[22.0,1.0,64],[23.0,1.0,64],[24.0,1.0,55],[24.0,1.0,71],[25.0,1.0,55],[26.0,1.0,55],[26.0,1.0,69],[27.0,1.0,55],[28.0,1.0,59],[29.0,1.0,59],[29.0,1.0,71],[30.0,1.0,59],[31.0,1.0,59],[32.0,1.0,59],[33.0,1.0,59],[34.0,1.0,59],[35.0,1.0,59]],bass=[[0.0,0.25,47],[0.25,0.25,47],[1.0,0.25,47],[1.25,0.25,47],[1.75,0.25,47],[2.0,0.25,47],[2.5,0.25,59],[3.25,0.25,47],[3.5,0.25,59],[4.0,0.25,52],[4.25,0.25,52],[5.0,0.25,52],[5.25,0.25,52],[5.75,0.25,52],[6.0,0.25,52],[6.5,0.25,52],[7.25,0.25,52],[7.5,0.25,52],[8.0,0.25,50],[8.25,0.25,50],[9.0,0.25,50],[9.25,0.25,50],[9.75,0.25,50],[10.0,0.25,40],[10.5,0.25,40],[11.25,0.25,40],[11.5,0.25,40],[12.0,0.25,47],[12.25,0.25,47],[13.0,0.25,47],[13.25,0.25,47],[13.75,0.25,47],[14.0,0.25,47],[14.5,0.25,59],[15.25,0.25,47],[15.5,0.25,59],[16.0,0.25,47],[16.25,0.25,47],[17.0,0.25,47],[17.25,0.25,47],[17.75,0.25,47],[18.0,0.25,47],[18.5,0.25,59],[19.25,0.25,47],[19.5,0.25,59],[20.0,0.25,52],[20.25,0.25,52],[21.0,0.25,52],[21.25,0.25,52],[21.75,0.25,52],[22.0,0.25,52],[22.5,0.25,52],[23.25,0.25,52],[23.5,0.25,52],[24.0,0.25,43],[24.25,0.25,43],[25.0,0.25,43],[25.25,0.25,43],[25.75,0.25,43],[26.0,0.25,43],[26.5,0.25,45],[27.25,0.25,45],[27.5,0.25,45],[28.0,0.25,47],[28.25,0.25,47],[29.0,0.25,47],[29.25,0.25,47],[29.75,0.25,47],[30.0,0.25,47],[30.5,0.25,59],[31.25,0.25,47],[31.5,0.25,59],[32.0,0.25,47],[32.25,0.25,47],[33.0,0.25,47],[33.25,0.25,47],[33.75,0.25,47],[34.0,0.25,47],[34.5,0.25,59],[35.25,0.25,47],[35.5,0.25,59]],secondsPerBeat=60/94,loopBeats=71;
+      const musicButton=document.getElementById('musicBtn');
+      let ac=null,bus=null,echo=null,feedback=null,noise=null,playing=false,timer=null,start=0,nextHalf=0,melIndex=0,bassIndex=0;
+      const frequency=n=>440*Math.pow(2,(n-69)/12);
+      function init(){if(ac)return;ac=new (window.AudioContext||window.webkitAudioContext)();bus=ac.createGain();bus.gain.value=.67;bus.connect(ac.destination);echo=ac.createDelay(1);echo.delayTime.value=.375;feedback=ac.createGain();feedback.gain.value=.32;echo.connect(feedback);feedback.connect(echo);echo.connect(bus);noise=ac.createBuffer(1,Math.round(ac.sampleRate*.25),ac.sampleRate);const data=noise.getChannelData(0);for(let i=0;i<data.length;i++)data[i]=Math.random()*2-1;}
+      function oscillator(type,hz,t,end,gain,dest){const o=ac.createOscillator(),g=ac.createGain();o.type=type;o.frequency.value=hz;g.gain.value=gain;o.connect(g);g.connect(dest);o.start(t);o.stop(end);}
+      function envelope(g,t,attack,hold,release,volume){g.gain.setValueAtTime(.00001,t);g.gain.linearRampToValueAtTime(Math.max(.0001,volume),t+attack);g.gain.setValueAtTime(Math.max(.0001,volume),t+attack+hold);g.gain.exponentialRampToValueAtTime(.00001,t+attack+hold+release);}
+      function melodyNote(note,t,beats){const hz=frequency(note),length=Math.max(.13,beats*secondsPerBeat*.85);
+        const lead=ac.createGain(),tone=ac.createBiquadFilter();tone.type='lowpass';tone.frequency.value=1350;tone.connect(lead);lead.connect(bus);
+        const lh=Math.max(.06,length*.6),end=t+.008+lh+.81;envelope(lead,t,.008,lh,.78,.085*.35);
+        oscillator('square',hz,t,end,.25,tone);oscillator('triangle',hz,t,end,.75,tone);oscillator('sine',hz*2.02,t,end,.09,tone);
+        const send=ac.createGain();send.gain.value=.9*.60;lead.connect(send);send.connect(echo);
+        const pad=ac.createGain(),warm=ac.createBiquadFilter();warm.type='lowpass';warm.frequency.value=1000;warm.connect(pad);pad.connect(bus);
+        const ph=Math.max(.08,length*.9),pend=t+.21+ph+1.8;envelope(pad,t,.21,ph,1.75,.075*.45);
+        oscillator('sawtooth',hz,t,pend,.30,warm);oscillator('triangle',hz*1.005,t,pend,.67,warm);oscillator('sine',hz*.5,t,pend,.17,warm);
+      }
+      function bassNote(note,t,beats){const hz=frequency(note-12),length=Math.max(.12,Math.min(beats*secondsPerBeat*.9,.95));const out=ac.createGain(),filter=ac.createBiquadFilter();filter.type='lowpass';filter.frequency.setValueAtTime(950,t);filter.frequency.exponentialRampToValueAtTime(180,t+.22);filter.connect(out);out.connect(bus);envelope(out,t,.008,length,.12,.22);oscillator('sawtooth',hz,t,t+length+.19,.6,filter);oscillator('square',hz,t,t+length+.19,.18,filter);}
+      function percussion(t,snare){const src=ac.createBufferSource(),filter=ac.createBiquadFilter(),g=ac.createGain();src.buffer=noise;filter.type=snare?'bandpass':'highpass';filter.frequency.value=snare?1400:7000;src.connect(filter);filter.connect(g);g.connect(bus);g.gain.setValueAtTime(snare?.13:.043,t);g.gain.exponentialRampToValueAtTime(.0001,t+(snare?.16:.045));src.start(t);src.stop(t+(snare?.17:.06));}
+      function schedule(){if(!playing)return;const horizon=ac.currentTime+.17;
+        while(start+nextHalf*.5*secondsPerBeat<horizon){const absoluteBeat=nextHalf*.5,when=start+absoluteBeat*secondsPerBeat,cycle=absoluteBeat%loopBeats;
+          if(when>=ac.currentTime-.04){
+            while(melIndex<melody.length&&melody[melIndex][0]<=cycle+.00001){const e=melody[melIndex++];melodyNote(e[2],when+(e[0]-cycle)*secondsPerBeat,e[1]);}
+            while(bassIndex<bass.length&&bass[bassIndex][0]<=cycle+.00001){const e=bass[bassIndex++];bassNote(e[2],when+(e[0]-cycle)*secondsPerBeat,e[1]);}
+            percussion(when,Number.isInteger(absoluteBeat)&&(absoluteBeat%4===1||absoluteBeat%4===3));
+          }else{while(melIndex<melody.length&&melody[melIndex][0]<=cycle+.00001)melIndex++;while(bassIndex<bass.length&&bass[bassIndex][0]<=cycle+.00001)bassIndex++;}
+          nextHalf++;if(nextHalf>=loopBeats*2){nextHalf=0;start+=loopBeats*secondsPerBeat;melIndex=bassIndex=0;}
+        }
+      }
+      const radio=document.querySelector('.radio'), radioTitle=document.getElementById('radioTitle');
+      const tracks=[{title:'NEW MOON ECHOES'}];
+      let trackIndex=0;
+      function updateRadio(){
+        radio.classList.toggle('playing',playing);
+        musicButton.textContent=playing?'❚❚':'▶';
+        musicButton.setAttribute('aria-pressed',String(playing));
+        musicButton.setAttribute('aria-label',playing?'Pause music':'Play music');
+        radioTitle.textContent=tracks[trackIndex].title;
+        radioTitle.classList.remove('scroll');
+        radioTitle.style.setProperty('--scroll-distance','0px');
+        requestAnimationFrame(()=>{
+          const overflow=Math.max(0,radioTitle.scrollWidth-radioTitle.parentElement.clientWidth+14);
+          if(overflow>0){radioTitle.style.setProperty('--scroll-distance',-overflow+'px');radioTitle.classList.add('scroll');}
+        });
+      }
+      function resetTrack(){start=ac.currentTime+.12;nextHalf=melIndex=bassIndex=0;}
+      async function toggleMusic(){
+        if(playing){playing=false;clearInterval(timer);timer=null;
+          bus.gain.setTargetAtTime(.0001,ac.currentTime,.035);updateRadio();return;}
+        init();await ac.resume();bus.gain.cancelScheduledValues(ac.currentTime);
+        bus.gain.setTargetAtTime(.67,ac.currentTime,.03);playing=true;resetTrack();
+        schedule();timer=setInterval(schedule,30);updateRadio();
+      }
+      musicButton.addEventListener('click',toggleMusic);
+      document.getElementById('nextBtn').addEventListener('click',()=>{
+        trackIndex=(trackIndex+1)%tracks.length;
+        if(playing)resetTrack();
+        updateRadio();
+      });
+      updateRadio();
+      })();
+let last = performance.now();
+    function frame(now) {
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
+
+      const gas = keys.has('arrowup') ? 1 : 0;
+      const brake = keys.has('arrowdown') ? 1 : 0;
+      const steerInput = (keys.has('arrowright') ? 1 : 0) - (keys.has('arrowleft') ? 1 : 0);
+
+      if (gas) {
+        speed += (4.3 * (1 - 0.72 * (speed / MAX_SPEED) ** 2)) * dt;
+      } else if (brake) {
+        speed -= 16.5 * dt;
+      } else {
+        speed *= Math.exp(-0.11 * dt);
+      }
+      speed = Math.max(0, Math.min(MAX_SPEED, speed));
+
+      steerAngle += (steerInput - steerAngle) * (1 - Math.exp(-12.5 * dt));
+      const speedRatio = speed / MAX_SPEED;
+      const gear = speed < 0.2 ? 0 : Math.min(5, 1 + Math.floor(speedRatio * 4.99));
+      if (gear > prevGear && gear > 1) {
+        shiftDipTimer = 0.13;
+      }
+      prevGear = gear;
+      if (shiftDipTimer > 0) shiftDipTimer = Math.max(0, shiftDipTimer - dt);
+
+      const gearSpan = gear === 0 ? 0 : speedRatio * 5 - (gear - 1);
+      displaySpeed += (speedRatio - displaySpeed) * (1 - Math.exp(-11 * dt));
+
+      const currentCurve = sample(trackCurve, trackPos);
+
+      if (audioOn && engineOsc && engineSub && engineGain && audioCtx) {
+        const pitchHz = 48 + gearSpan * 52 + speedRatio * 36 - (shiftDipTimer > 0 ? 18 : 0);
+        engineOsc.frequency.setTargetAtTime(pitchHz, audioCtx.currentTime, 0.04);
+        engineSub.frequency.setTargetAtTime(pitchHz * 0.5, audioCtx.currentTime, 0.04);
+        engineGain.gain.setTargetAtTime(0.02 + speedRatio * 0.042, audioCtx.currentTime, 0.06);
+      }
+
+      // Quicker heading-based steering so turn-in easily keeps pace with tight curves
+      const steerAuth = speed > 0.05 ? Math.min(1, 0.42 + speedRatio * 0.75) : 0;
+      const turnRate = 3.1;
+      const yawScale = 1.15;
+      carHeading += steerAngle * turnRate * steerAuth * dt;
+      carHeading -= currentCurve * speed * yawScale * dt;
+      // Gentle self-aligning caster torque when wheel is centered
+      carHeading *= Math.exp(-1.1 * (1 - Math.abs(steerAngle)) * dt);
+      carHeading = Math.max(-1.05, Math.min(1.05, carHeading));
+
+      roadShift += Math.sin(carHeading) * speed * 1.95 * dt;
+      const maxShift = ROAD_HALF * 1.08;
+      if (Math.abs(roadShift) > maxShift) {
+        roadShift = Math.sign(roadShift) * maxShift;
+        carHeading *= Math.exp(-6 * dt);
+      }
+
+      skyHeading += (carHeading * 42 + currentCurve * speed * 14) * dt;
+
+      const targetRoll = steerAngle * 0.09 * (0.35 + 0.65 * speedRatio);
+      roll += (targetRoll - roll) * (1 - Math.exp(-7 * dt));
+
+      trackPos = (trackPos + speed * dt) % TRACK_LEN;
+      speedVal.textContent = `${Math.round(speed / MAX_SPEED * 187)} km/h`;
+
+      const baseSlice = Math.floor(trackPos);
+      const currentIdx = ((baseSlice % TRACK_LEN) + TRACK_LEN) % TRACK_LEN;
+      const cameraInTunnel = isTunnelSlice(currentIdx);
+
+      // 1. Render blue outside world at 320x200
+      wctx.fillStyle = '#000';
+      wctx.fillRect(0, 0, WORLD_W, WORLD_H);
+
+      if (!cameraInTunnel) {
+        drawSky(now * 0.001);
+      }
+
+      const focal = (WORLD_H * 0.44) / Math.tan((fov * Math.PI) / 360);
+      const frac = trackPos - baseSlice;
+      const baseY = sample(trackY, trackPos);
+
+      const rawSlope = (sample(trackY, trackPos + 6) - sample(trackY, trackPos - 2)) / 8;
+      smoothSlope += (rawSlope - smoothSlope) * (1 - Math.exp(-6 * dt));
+
+      // C1-continuous quadratic curve integration with heading slope
+      let dCurveX = -currentCurve * frac - carHeading * 0.45;
+      let curveX = 0;
+      let clipY = Infinity;
+      const slices = [];
+
+      for (let step = 1; step <= DRAW_SLICES; step++) {
+        const sliceIndex = baseSlice + step;
+        const rawDepth = step - frac;
+        if (rawDepth <= 0.18) continue;
+
+        const stepSpan = step === 1 ? (1 - frac) : 1;
+        const zProj = effectiveDepth(rawDepth);
+        dCurveX += sample(trackCurve, sliceIndex) * stepSpan;
+        curveX += dCurveX * stepSpan;
+
+        const roadCenterX = curveX - roadShift;
+        const roadY = (sample(trackY, sliceIndex) - baseY) - smoothSlope * rawDepth;
+        const scale = focal / zProj;
+
+        const s = {
+          index: sliceIndex,
+          rawDepth,
+          scale,
+          clipY,
+          screenY(heightAboveRoad) {
+            return (CAMERA_HEIGHT - (roadY + heightAboveRoad)) * scale;
+          },
+          screenX(offsetFromCenter) {
+            return (roadCenterX + offsetFromCenter) * scale;
+          }
+        };
+
+        const groundY = s.screenY(0);
+        const occluded = groundY > clipY + 1.2;
+        if (groundY < clipY) clipY = groundY;
+        slices.push({ s, occluded });
+      }
+
+      wctx.save();
+      wctx.translate(WORLD_W * 0.5, WORLD_H * 0.52);
+      wctx.rotate(roll);
+      wctx.shadowColor = worldPal.glow;
+
+      const oncomingS = ((-now * 0.008) % TRACK_LEN + TRACK_LEN) % TRACK_LEN;
+      const aheadS = ((now * 0.0045 + 28) % TRACK_LEN + TRACK_LEN) % TRACK_LEN;
+      let closestOncomingDepth = Infinity;
+
+      for (let k = slices.length - 1; k >= 0; k--) {
+        const { s, occluded } = slices[k];
+        const nextEntry = k > 0 ? slices[k - 1] : null;
+        if (occluded && (!nextEntry || nextEntry.occluded)) continue;
+
+        const t = Math.max(0, Math.min(1, (s.rawDepth - FOG_START) / (FOG_END - FOG_START)));
+        const fog = (1 - t) * (1 - t);
+        if (fog <= 0.01) continue;
+
+        const idx = ((s.index % TRACK_LEN) + TRACK_LEN) % TRACK_LEN;
+        const y0 = s.screenY(0);
+        const l0 = s.screenX(-ROAD_HALF);
+        const r0 = s.screenX(ROAD_HALF);
+        const inTunnel = isTunnelSlice(idx);
+
+        if (nextEntry) {
+          const n = nextEntry.s;
+          const y1 = n.screenY(0);
+          const l1 = n.screenX(-ROAD_HALF);
+          const r1 = n.screenX(ROAD_HALF);
+
+          wctx.shadowBlur = 0;
+          wctx.fillStyle = '#000';
+          wctx.beginPath();
+          wctx.moveTo(l0, y0);
+          wctx.lineTo(r0, y0);
+          wctx.lineTo(r1, y1);
+          wctx.lineTo(l1, y1);
+          wctx.closePath();
+          wctx.fill();
+
+          strokeWith(wctx, worldPal.wire, fog, () => {
+            drawLine(wctx, l0, y0, l1, y1);
+            drawLine(wctx, r0, y0, r1, y1);
+            drawLine(wctx, s.screenX(-ROAD_HALF - 1.4), y0, n.screenX(-ROAD_HALF - 1.4), y1);
+            drawLine(wctx, s.screenX(ROAD_HALF + 1.4), y0, n.screenX(ROAD_HALF + 1.4), y1);
+
+            const dashPhase = idx % 4;
+            if (dashPhase < 2) {
+              const cw0 = s.screenX(-0.4);
+              const ce0 = s.screenX(0.4);
+              const cw1 = n.screenX(-0.4);
+              const ce1 = n.screenX(0.4);
+              drawLine(wctx, cw0, y0, cw1, y1);
+              drawLine(wctx, ce0, y0, ce1, y1);
+              if (dashPhase === 0) {
+                drawLine(wctx, cw1, y1, ce1, y1);
+              } else {
+                drawLine(wctx, cw0, y0, ce0, y0);
+              }
+            }
+          });
+        }
+
+        if (occluded) continue;
+
+        if (inTunnel && idx % 4 === 0) {
+          const ribHalf = ROAD_HALF + 2.2;
+          const wallY = s.screenY(6.8);
+          const shoulderY = s.screenY(10.6);
+          const crownY = s.screenY(12.2);
+          strokeWith(wctx, worldPal.wire, fog, () => {
+            drawLine(wctx, s.screenX(-ribHalf), y0, s.screenX(-ribHalf), wallY);
+            drawLine(wctx, s.screenX(-ribHalf), wallY, s.screenX(-ribHalf * 0.62), shoulderY);
+            drawLine(wctx, s.screenX(-ribHalf * 0.62), shoulderY, s.screenX(ribHalf * 0.62), shoulderY);
+            drawLine(wctx, s.screenX(ribHalf * 0.62), shoulderY, s.screenX(ribHalf), wallY);
+            drawLine(wctx, s.screenX(ribHalf), wallY, s.screenX(ribHalf), y0);
+            drawRectOutline(wctx, s.screenX(-1.8), crownY + 1.1 * s.scale, 3.6 * s.scale, 0.35 * s.scale);
+          });
+
+          if (s.rawDepth < 36) {
+            const proximity = Math.pow(1 - s.rawDepth / 36, 1.3);
+            drawGlowLamp(
+              wctx,
+              s.screenX(-1.6),
+              crownY + 1.12 * s.scale,
+              3.2 * s.scale,
+              Math.max(1.1, 0.34 * s.scale),
+              worldPal.hi,
+              worldPal.glow,
+              fog,
+              proximity
+            );
+          }
+        } else if (hasStreetlights(idx) && idx % 8 === 0) {
+          const poleTopY = s.screenY(9.2);
+          const armEndY = s.screenY(10.1);
+          for (const side of [-1, 1]) {
+            const basePx = s.screenX(side * (ROAD_HALF + 2.1));
+            const tipPx = s.screenX(side * (ROAD_HALF - 0.8));
+            const lampW = Math.max(1.1, 1.08 * s.scale);
+            const lampH = Math.max(0.8, 0.36 * s.scale);
+
+            strokeWith(wctx, worldPal.wire, fog, () => {
+              drawLine(wctx, basePx, y0, basePx, poleTopY);
+              drawLine(wctx, basePx, poleTopY, tipPx, armEndY);
+              drawRectOutline(wctx, tipPx - lampW * 0.5, armEndY, lampW, lampH);
+            });
+
+            if (s.rawDepth < 38) {
+              const proximity = Math.pow(1 - s.rawDepth / 38, 1.25);
+              drawGlowLamp(
+                wctx,
+                tipPx - lampW * 0.46,
+                armEndY + lampH * 0.08,
+                lampW * 0.92,
+                Math.max(1.1, lampH * 0.88),
+                worldPal.hi,
+                worldPal.glow,
+                fog,
+                proximity
+              );
+            }
+          }
+        }
+
+        if (showChevronAt(idx) && idx % 5 === 0) {
+          const localCurve = trackCurve[idx];
+          const outSide = localCurve > 0 ? -1 : 1;
+          const bx = s.screenX(outSide * (ROAD_HALF + 2.6));
+          const boardTop = s.screenY(3.4);
+          const boardBot = s.screenY(1.6);
+          const bw = Math.max(1, 1.1 * s.scale);
+          strokeWith(wctx, worldPal.wire, fog, () => {
+            drawRectOutline(wctx, bx - bw * 0.5, boardTop, bw, boardBot - boardTop);
+            const dir = -outSide * 0.32 * s.scale;
+            const my = (boardTop + boardBot) * 0.5;
+            drawLine(wctx, bx - dir, boardTop + 0.25 * s.scale, bx + dir, my);
+            drawLine(wctx, bx + dir, my, bx - dir, boardBot - 0.25 * s.scale);
+          });
+        }
+
+        if (!inTunnel && idx % 90 === 30) {
+          const panelL = s.screenX(-7.0);
+          const panelR = s.screenX(7.0);
+          const panelTop = s.screenY(14.1);
+          const panelBot = s.screenY(10.2);
+
+          wctx.shadowBlur = 0;
+          wctx.fillStyle = '#000';
+          wctx.fillRect(panelL, panelTop, panelR - panelL, panelBot - panelTop);
+
+          strokeWith(wctx, worldPal.wire, fog, () => {
+            drawRectOutline(wctx, panelL, panelTop, panelR - panelL, panelBot - panelTop);
+            for (const laneOffset of [-3.0, 3.0]) {
+              const ax = s.screenX(laneOffset);
+              const ayTop = s.screenY(13.2);
+              const ayBot = s.screenY(11.0);
+              const head = 0.85 * s.scale;
+              drawLine(wctx, ax, ayTop, ax, ayBot);
+              drawLine(wctx, ax, ayBot, ax - head, ayBot - head);
+              drawLine(wctx, ax, ayBot, ax + head, ayBot - head);
+            }
+          });
+        }
+
+        if (Math.abs(((idx - oncomingS + TRACK_LEN + 60) % 120) - 60) < 0.5) {
+          drawOncomingCar(s, -5.2, s.clipY, fog);
+          if (s.rawDepth < closestOncomingDepth) closestOncomingDepth = s.rawDepth;
+        }
+
+        if (Math.abs(((idx - aheadS + TRACK_LEN + 75) % 150) - 75) < 0.5) {
+          drawSameLaneCar(s, 4.8, s.clipY, fog);
+        }
+      }
+
+      // Lock both the whoosh SFX and headlight flash directly to the rendered oncoming car's rawDepth
+      if (closestOncomingDepth < 8.5 && speedRatio > 0.08 && now - lastWhooshAt > 650) {
+        triggerWhoosh(0.45 + speedRatio * 0.55);
+        lastWhooshAt = now;
+      }
+      const targetPassFlash = (closestOncomingDepth >= 3.5 && closestOncomingDepth <= 15)
+        ? Math.pow(1 - Math.abs(closestOncomingDepth - 7.2) / 7.8, 1.8) * (0.45 + 0.55 * speedRatio)
+        : 0;
+      passFlash += (Math.max(0, targetPassFlash) - passFlash) * (1 - Math.exp(-18 * dt));
+
+      wctx.restore();
+
+      // 2. Upscale the 320x200 blue world 2x + half-res additive CRT bloom pass
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(worldCanvas, 0, 0, W, H);
+
+      bctx.clearRect(0, 0, bloomCanvas.width, bloomCanvas.height);
+      bctx.drawImage(worldCanvas, 0, 0, bloomCanvas.width, bloomCanvas.height);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 0.34;
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(bloomCanvas, 0, 0, W, H);
+      ctx.restore();
+      ctx.imageSmoothingEnabled = false;
+
+      // 3. Draw the dark stealth cockpit and backlit, track-reactive rearview mirror
+      drawRearviewMirror(now * 0.001, speedRatio, dt, currentIdx);
+      drawStealthCockpit(now * 0.001, speedRatio);
+
+      // 4. Brief cool headlight flash across the whole screen as the visible oncoming car fills the windshield
+      if (passFlash > 0.01) {
+        ctx.save();
+        ctx.fillStyle = `rgba(195, 232, 255, ${(passFlash * 0.24).toFixed(3)})`;
+        ctx.fillRect(0, 0, W, H);
+        ctx.restore();
+      }
+
+      requestAnimationFrame(frame);
+    }
+
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>
