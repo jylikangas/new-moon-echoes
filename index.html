@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Wireframe Pseudo-3D Road Sandbox (v36 - Radio HUD)</title>
+  <title>New Moon Echoes (v37 - Phase One)</title>
   <style>
     html, body {
       margin: 0;
@@ -93,7 +93,7 @@
       <button id="nextBtn" class="hudBtn radioNext" type="button" aria-label="Next track" title="Next track">&#9654;&#9654;</button>
       <span class="reels" aria-hidden="true"><i></i><i></i></span>
     </div>
-    <span id="speedVal">0 km/h</span>
+
   </div>
   <canvas id="c" width="640" height="400"></canvas>
   <div id="scanlines"></div>
@@ -123,7 +123,6 @@
     bctx.imageSmoothingEnabled = true;
 
     const audBtn = document.getElementById('audBtn');
-    const speedVal = document.getElementById('speedVal');
 
     // Classic blue wireframe palette for the outside world
     const worldPal = {
@@ -398,17 +397,6 @@
         wctx.fillRect(Math.floor(sx), Math.floor(sy), 1, 1);
       }
 
-      const cityPresence=Math.pow(Math.max(0,Math.sin(trackPos/115+.7)),4)*.42;
-      if(cityPresence>.03){
-        for(let i=0;i<17;i++){
-          const x=((238+i*3.4-skyHeading*.28)%WORLD_W+WORLD_W)%WORLD_W;
-          const h=2+((i*13+i*i*3)%8);
-          wctx.shadowBlur=0;wctx.fillStyle=`rgba(6,38,67,${(cityPresence*.5).toFixed(3)})`;
-          wctx.fillRect(Math.round(x),Math.round(skyBottom-3-h),3,h+2);
-          if(i%3){wctx.fillStyle=rgba(worldPal.hi,cityPresence*.4);
-            wctx.fillRect(Math.round(x+1),Math.round(skyBottom-h-1),1,1);}
-        }
-      }
       wctx.restore();
     }
 
@@ -1026,6 +1014,11 @@ let last = performance.now();
       } else {
         speed *= Math.exp(-0.11 * dt);
       }
+        // Curve load balances throttle near 185 on sustained bends at full speed,
+        // then recovers under throttle. No random speedometer animation.
+        const bend = Math.min(1, Math.abs(sample(trackCurve, trackPos)) / 0.062);
+        const highSpeed = Math.max(0, (speed / MAX_SPEED - 0.78) / 0.22);
+        speed -= 1.40 * bend * highSpeed * dt;
       speed = Math.max(0, Math.min(MAX_SPEED, speed));
 
       steerAngle += (steerInput - steerAngle) * (1 - Math.exp(-12.5 * dt));
@@ -1072,7 +1065,6 @@ let last = performance.now();
       roll += (targetRoll - roll) * (1 - Math.exp(-7 * dt));
 
       trackPos = (trackPos + speed * dt) % TRACK_LEN;
-      speedVal.textContent = `${Math.round(speed / MAX_SPEED * 187)} km/h`;
 
       const baseSlice = Math.floor(trackPos);
       const currentIdx = ((baseSlice % TRACK_LEN) + TRACK_LEN) % TRACK_LEN;
